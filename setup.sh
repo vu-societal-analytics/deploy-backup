@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Sets up the nightly backup on this server, as described in "Installation: backups" of the lab's
-# infrastructure documentation: https://vu-societal-analytics.github.io/societal-analytics-lab-infra/install/backups/
+# Sets up the nightly backup on this server, as described in README.md.
 # Run from the clone in /opt/backup. Safe to run more than once (it never replaces a password or
 # a repository that exists).
 #
