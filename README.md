@@ -107,17 +107,45 @@ Every night, after the local backup, the new backups are copied to a second repo
 
 **In Cloudflare** (a lab account that at least two people can access):
 
-1. **R2 → Create bucket:** one per server, named after it (e.g. `keycloak-vm`), with **Location: Jurisdiction EU**.
-2. **The bucket → Settings → Bucket lock rules:** add a rule for each of the prefixes `data/`, `snapshots/`, `keys/` and `config`, with **30 days** retention. Nothing under these can then be deleted or overwritten for 30 days, whatever key is used, and the rules can only be changed in the dashboard. So someone who breaks into the server can't wipe the off-site history. Leave `locks/` and `index/` without a rule: restic must be able to delete its own lock files and rewrite its index (which it can rebuild from the data).
-3. **R2 → Manage API tokens → Create API token:** **Object Read & Write**, limited to this one bucket. Copy the **Access Key ID**, the **Secret Access Key**, and the bucket's S3 endpoint (for an EU bucket: `https://<account id>.eu.r2.cloudflarestorage.com`).
+1. **R2 → Create bucket:** one per server, named after it (e.g. `sal-keycloak`), with **Location: Jurisdiction EU**.
+2. **The bucket → Settings → Bucket lock rules:** one rule per prefix, each with **30 days** retention:
+
+    | Rule name (anything) | Prefix |
+    | --- | --- |
+    | `data` | `data/` |
+    | `snapshots` | `snapshots/` |
+    | `keys` | `keys/` |
+    | `config` | `config` (a single file: no slash) |
+
+    Nothing under these can then be deleted or overwritten for 30 days, whatever key is used, and the rules can only be changed in the dashboard: someone who breaks into the server can't wipe the off-site history. Don't make one rule for the whole bucket (an empty prefix): `locks/` and `index/` must stay unlocked, because restic deletes its own lock files after each run and rewrites its index (which it can rebuild from the data).
+3. **An access key, on R2's own page** (not the general API tokens page under your profile, which gives keys for Cloudflare's API, not for S3): **R2 → Manage API tokens → Create API token**:
+    * an **Account** token (it belongs to the lab's account, not to a person),
+    * **Permissions:** Object Read & Write,
+    * **Specify bucket(s):** only this server's bucket (for an EU bucket: in the EU jurisdiction),
+    * **TTL:** unlimited (an expired key stops the copies).
+
+    The next page shows three secrets, **only once**. restic needs the **Access Key ID** (32 characters) and the **Secret Access Key** (64 characters), not the **Token value** (which is for Cloudflare's own API). Store both in the password manager, next to this server's restic password.
 
 **On the server,** add to `/etc/restic/env` (`sudo nano /etc/restic/env`):
 
 ```
 OFFSITE_REPOSITORY=s3:https://<account id>.eu.r2.cloudflarestorage.com/<bucket>
-AWS_ACCESS_KEY_ID=<access key id>
-AWS_SECRET_ACCESS_KEY=<secret access key>
+AWS_ACCESS_KEY_ID=<Access Key ID>
+AWS_SECRET_ACCESS_KEY=<Secret Access Key>
 AWS_DEFAULT_REGION=auto
+```
+
+* `OFFSITE_REPOSITORY` is the S3 API address from the bucket's settings page, with `s3:` in front and `/` plus the bucket name at the end. An EU bucket is only reachable through the address with `.eu.`.
+* The two `AWS_` names are what restic reads for any S3 storage, R2 included; the values go after `=`, without quotes.
+
+Check what you entered, without showing the secrets (the keys should be 32 and 64 characters):
+
+```bash
+sudo grep -E "OFFSITE|AWS_DEFAULT" /etc/restic/env
+```
+
+```bash
+sudo awk -F= '/AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY/ {print $1, length($2), "characters"}' /etc/restic/env
 ```
 
 Then run the setup again: it creates the off-site repository (with the same password as the local one, and the same chunking, so copies only send what is new):
@@ -131,5 +159,14 @@ The next nightly run copies everything that is there; to try it now: `sudo syste
 * **What is kept there:** everything from the last 35 days, and the newest backup of each of the last 6 months (`OFFSITE_KEEP` in `/etc/restic/env`). Never anything younger than 35 days is removed, so the job doesn't try to delete what the 30-day lock still protects.
 * **A failed copy** makes the run fail, so healthchecks.io emails about it.
 * **Restoring from the off-site copy:** the same as above, with `--offsite`: `sudo ./restic.sh --offsite restore latest --target /tmp/restore --include /opt/<app>`. On a new server: set up `/etc/restic/password` (from the password manager) and `/etc/restic/env` first.
+
+**Troubleshooting:**
+
+| Message | Cause |
+| --- | --- |
+| `invalid backend` | `OFFSITE_REPOSITORY` lacks `s3:` at the start. |
+| `Access Denied` | For an EU bucket, the address without `.eu.`; or the Token value instead of the Access Key ID and Secret Access Key; or a token that is read-only, or not for this bucket. |
+| `NoSuchBucket` | The bucket name at the end of the address is wrong. |
+| The nightly run fails while removing old data off-site | Now and then it tries to delete a file the 30-day lock still protects. Nothing is lost, and a later night succeeds; if it keeps happening, the removal needs adjusting. |
 
 Tested with a local S3 server (November 2026): setting up the off-site repository, nightly copies (only what is new), a restore from the off-site copy, and the removal of old backups there (everything from the last 35 days kept, plus the newest of each month). Not tested here: R2 itself and its bucket lock rules.
