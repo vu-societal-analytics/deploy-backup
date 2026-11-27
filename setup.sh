@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sets up the nightly backup on this server, as described in README.md.
 # Run from the clone in /opt/backup. Safe to run more than once (it never replaces a password or
-# a repository that exists).
+# a repository that exists): run it again after adding the off-site copy to /etc/restic/env.
 #
 #   sudo /opt/backup/setup.sh [<ping url>]
 #     <ping url>   the healthchecks.io URL of this server (optional; can be added to /etc/restic/env later)
@@ -51,7 +51,19 @@ else
 	"$here/restic.sh" init
 fi
 
-step "5. Every night (backup.timer)"
+step "5. The off-site copy"
+if ! grep -q '^OFFSITE_REPOSITORY=' /etc/restic/env; then
+	echo "not set up (optional: see Off-site copy in README.md)"
+elif "$here/restic.sh" --offsite cat config >/dev/null 2>&1; then
+	echo "exists: kept"
+else
+	# The same chunking as the local repository, so copies only send what is new
+	local_repo="$(set -a; . /etc/restic/env; echo "${RESTIC_REPOSITORY:-/var/backups/restic}")"
+	local_password="$(set -a; . /etc/restic/env; echo "${RESTIC_PASSWORD_FILE:-/etc/restic/password}")"
+	"$here/restic.sh" --offsite init --from-repo "$local_repo" --from-password-file "$local_password" --copy-chunker-params
+fi
+
+step "6. Every night (backup.timer)"
 systemctl link /opt/backup/backup.service /opt/backup/backup.timer
 systemctl enable --now backup.timer
 systemctl list-timers backup.timer --no-pager

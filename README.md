@@ -17,12 +17,13 @@ Every night it:
 2. **backs up `/opt`** with [restic](https://restic.net): encrypted on the server, before anything leaves it, and only the changes since the last backup;
 3. **removes old backups:** it keeps the last 7 daily, 4 weekly and 6 monthly backups, so data deleted on the server can remain in these backups for up to 6 months;
 4. **checks the backups:** the structure every night, and on Sundays also a sample of 5% of the data itself;
-5. **reports the result** to the monitoring, which emails us when a backup failed or didn't run ([Monitoring](#monitoring)).
+5. **copies the new backups off-site,** if set up ([Off-site copy](#off-site-copy));
+6. **reports the result** to the monitoring, which emails us when a backup failed or didn't run ([Monitoring](#monitoring)).
 
 > [!WARNING]
-> **For now, the backups stay on the server itself**
+> **Local backups alone don't survive losing the server**
 >
-> Until the lab has a place for backups elsewhere, they are stored on the same server (`/var/backups/restic`). They protect against mistakes (a deleted file, a failed upgrade), but **not against losing the server**: for that, there are only the server backups of VU IT. **TODO: a location off the server, to be agreed with VU IT ([Changing the location](#changing-the-location)).**
+> The backups are stored on the server itself (`/var/backups/restic`). They protect against mistakes (a deleted file, a failed upgrade), but **not against losing the server**: for that, set up the [off-site copy](#off-site-copy) (besides the server backups of VU IT).
 >
 > The database server is not covered by this page yet. **TODO**
 
@@ -100,18 +101,35 @@ The files are then in `/tmp/restore/opt/<app>/...`. Stop the app (`sudo docker c
 
 **Test a restore** after setting up the backups, and then twice a year: a backup that can't be restored is no backup.
 
-## Changing the location
+## Off-site copy
 
-Once there is a place for backups elsewhere (e.g. an SFTP server or S3 storage), add it to `/etc/restic/env`, with what that location needs (e.g. its access keys), and create the repository there:
+Every night, after the local backup, the new backups are copied to a second repository elsewhere (`restic copy`: only what is new, still encrypted), and old ones are removed there too. Restores normally come from the local copy; the off-site copy is for losing the server. We use Cloudflare R2 (S3-compatible, the first 10 GB free); any S3 storage works the same way.
+
+**In Cloudflare** (a lab account that at least two people can access):
+
+1. **R2 → Create bucket:** one per server, named after it (e.g. `keycloak-vm`), with **Location: Jurisdiction EU**.
+2. **The bucket → Settings → Bucket lock rules:** add a rule for each of the prefixes `data/`, `snapshots/`, `keys/` and `config`, with **30 days** retention. Nothing under these can then be deleted or overwritten for 30 days, whatever key is used, and the rules can only be changed in the dashboard. So someone who breaks into the server can't wipe the off-site history. Leave `locks/` and `index/` without a rule: restic must be able to delete its own lock files and rewrite its index (which it can rebuild from the data).
+3. **R2 → Manage API tokens → Create API token:** **Object Read & Write**, limited to this one bucket. Copy the **Access Key ID**, the **Secret Access Key**, and the bucket's S3 endpoint (for an EU bucket: `https://<account id>.eu.r2.cloudflarestorage.com`).
+
+**On the server,** add to `/etc/restic/env` (`sudo nano /etc/restic/env`):
 
 ```
-RESTIC_REPOSITORY=s3:https://<host>/<bucket>/<server>
-AWS_ACCESS_KEY_ID=<key>
-AWS_SECRET_ACCESS_KEY=<secret>
+OFFSITE_REPOSITORY=s3:https://<account id>.eu.r2.cloudflarestorage.com/<bucket>
+AWS_ACCESS_KEY_ID=<access key id>
+AWS_SECRET_ACCESS_KEY=<secret access key>
+AWS_DEFAULT_REGION=auto
 ```
+
+Then run the setup again: it creates the off-site repository (with the same password as the local one, and the same chunking, so copies only send what is new):
 
 ```bash
-sudo ./restic.sh init
+sudo /opt/backup/setup.sh
 ```
 
-The local backups can be copied over with `restic copy`, or kept until they have expired.
+The next nightly run copies everything that is there; to try it now: `sudo systemctl start backup.service`, then `sudo ./restic.sh --offsite snapshots`.
+
+* **What is kept there:** everything from the last 35 days, and the newest backup of each of the last 6 months (`OFFSITE_KEEP` in `/etc/restic/env`). Never anything younger than 35 days is removed, so the job doesn't try to delete what the 30-day lock still protects.
+* **A failed copy** makes the run fail, so healthchecks.io emails about it.
+* **Restoring from the off-site copy:** the same as above, with `--offsite`: `sudo ./restic.sh --offsite restore latest --target /tmp/restore --include /opt/<app>`. On a new server: set up `/etc/restic/password` (from the password manager) and `/etc/restic/env` first.
+
+Tested with a local S3 server (November 2026): setting up the off-site repository, nightly copies (only what is new), a restore from the off-site copy, and the removal of old backups there (everything from the last 35 days kept, plus the newest of each month). Not tested here: R2 itself and its bucket lock rules.
